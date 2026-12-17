@@ -1,5 +1,6 @@
-# Mr.Sword IRC Client - Terminal Sürümü (2025)
-<img width="550" height="510" alt="image" src="https://github.com/user-attachments/assets/773848e7-ec55-408f-8852-ca0d3ed4d2f5" />
+# Mr.Sword IRC Client - Terminal Sürümü (2026)
+<img width="902" height="623" alt="image" src="https://github.com/user-attachments/assets/762fc796-788e-4d43-9a32-ca321fddc0dd" />
+
 
 Bu proje, terminal (komut satırı) üzerinden çalışan, hacker/matrix temalı bir IRC istemcisi simülasyonu ve P2P sohbet aracıdır. Web tarayıcısı gerektirmez, doğrudan terminalinizde çalışır.
 
