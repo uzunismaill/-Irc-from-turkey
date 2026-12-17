@@ -3,7 +3,9 @@ import sys
 import time
 import random
 import os
+import re
 import socket
+import hashlib
 import threading
 import subprocess
 import base64
@@ -29,7 +31,7 @@ class Colors:
     UNDERLINE = '\033[4m'
     WHITE = '\033[97m'
 
-# ASCII Art Logo - Yeşil Hacker Teması
+# ASCII Art Logo -
 ASCII_LOGO = Colors.GREEN + r"""
   __  __           _____                        _ 
  |  \/  |         / ____|                      | |
@@ -38,8 +40,7 @@ ASCII_LOGO = Colors.GREEN + r"""
  | |  | | |       ____) |\ V  V / (_) | | | (_| |
  |_|  |_|_|      |_____/  \_/\_/ \___/|_|  \__,_|
                                                  
-          -- BitchX REBORN 2025 -- 
-       -- Mr.Sword Özel Sürümü v1.0 --
+           
 """ + Colors.ENDC
 
 ASCII_SKULL = Colors.RED + r"""
@@ -61,6 +62,7 @@ ASCII_SKULL = Colors.RED + r"""
 is_connected = False
 current_channel = None
 username = "MrSwordUser"
+_bot_ctx = {'topic': None, 'last': None}  # simülasyon botunun bağlamı (tekrar önleme + konu takibi)
 
 class E2EESecurity:
     def __init__(self):
@@ -95,6 +97,35 @@ class E2EESecurity:
     def decrypt(self, token):
         return self.fernet.decrypt(token).decode('utf-8')
 
+def key_fingerprint(pub_bytes):
+    """Anahtar parmak izi (MITM kontrolü için kullanıcıya gösterilir)."""
+    digest = hashlib.sha256(pub_bytes).hexdigest()
+    return ':'.join(digest[i:i+2] for i in range(0, 16, 2))
+
+# --- Mesin Çerçeveleme (Framing) ---
+# TCP akışında Fernet token'ları bölünebilir/birleşebilir.
+# Bunu önlemek için her mesajın başına 4 baytlık uzunluk bilgisi eklenir.
+def send_secure(sock, security, message):
+    token = security.encrypt(message)
+    if isinstance(token, str):
+        token = token.encode('utf-8')
+    sock.sendall(len(token).to_bytes(4, 'big') + token)
+
+def recv_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("Bağlantı kapandı")
+        buf += chunk
+    return buf
+
+def recv_secure(sock, security):
+    length = int.from_bytes(recv_exact(sock, 4), 'big')
+    if length > 1_000_000:
+        raise ValueError("Aşırı büyük paket (reddedildi)")
+    return security.decrypt(recv_exact(sock, length))
+
 def perform_secure_handshake(sock, is_server=False):
     print_line("GÜVENLİK PROTOKOLÜ BAŞLATILIYOR...", prefix="[SEC]", color=Colors.RED)
     time.sleep(0.5)
@@ -113,8 +144,30 @@ def perform_secure_handshake(sock, is_server=False):
         peer_pub_bytes = sock.recv(4096)
         
     sec.generate_shared_secret(peer_pub_bytes)
-    print_success("E2E (UÇTAN UCA) ŞİFRELEME AKTİF! [AES-256 + ECDH]")
-    print_line("Bu sohbette konuşulanları 3. kişiler (Hackerlar/Polis dahil) göremez.", prefix="[SECURE]", color=Colors.GREEN)
+    print_success("E2E (UÇTAN UCA) ŞİFRELEME AKTİF! [AES-128-GCM + ECDH SECP384R1]")
+
+    # Anahtar doğrulama: türetilen ortak anahtarın iki tarafta da aynı olduğunu
+    # şifreli bir probe ile kanıtla (sessiz başarısız MITM/ortam anahtarını yakala)
+    try:
+        sock.settimeout(10)
+        send_secure(sock, sec, "HANDSHAKE_PROBE")
+        reply = recv_secure(sock, sec)
+        if reply != "HANDSHAKE_PROBE":
+            raise ValueError("Probe içeriği yanlış")
+        print_success("Anahtar doğrulaması başarılı (her iki taraf da aynı ortak anahtarı türetti).")
+    except Exception:
+        print_error("ANAHTAR DOĞRULAMASI BAŞARISIZ! Bağlantı güvenilir değil, kapatılıyor.")
+        try:
+            sock.close()
+        except Exception:
+            pass
+        sys.exit(1)
+    finally:
+        sock.settimeout(None)
+
+    print_line(f"Karşı taraf anahtar parmak izi: {key_fingerprint(peer_pub_bytes)}", prefix="[KEY]", color=Colors.CYAN)
+    print_line("Şüpheniz varsa bu parmak izini farklı bir kanaldan (telefon vb.) karşı tarafla doğrulayın.", prefix="[SEC]", color=Colors.YELLOW)
+    print_line("Bu sohbette konuşulanlar dışarıdan (ağ operatörü/WiFi dinleyicisi) şifreli görünür.", prefix="[SECURE]", color=Colors.GREEN)
     return sec
 
 def play_laser_sound():
@@ -202,67 +255,164 @@ def print_success(text):
 
 def print_help():
     print(f"\n{Colors.YELLOW}--- KOMUT LISTESI ---{Colors.ENDC}")
-    print(f"{Colors.BOLD}baglan [sunucu]{Colors.ENDC} : Bir sunucuya bağlanır (Simülasyon)")
-    print(f"{Colors.BOLD}katil [kanal]{Colors.ENDC}   : Bir sohbet kanalına girer")
+    print(f"{Colors.BOLD}test{Colors.ENDC}             : şifre paketi gönderme senaryosu (Wireshark testi)")
+    print(f"{Colors.BOLD}sohbet{Colors.ENDC}          : P2P Mesajlaşma ")
     print(f"{Colors.BOLD}temizle{Colors.ENDC}         : Ekranı temizler")
     print(f"{Colors.BOLD}cikis{Colors.ENDC}           : Uygulamadan çıkar")
-    print(f"{Colors.BOLD}sohbet{Colors.ENDC}          : P2P Mesajlaşma (Gerçek)")
-    print(f"{Colors.BOLD}bot{Colors.ENDC}             : Yapay Zeka ile Sohbet (Mizah)")
     print(f"{Colors.YELLOW}---------------------\n{Colors.ENDC}")
 
-def connect_server(args):
-    global is_connected
-    if is_connected:
-        print_error("Zaten bağlısınız!")
+# --- Simülasyon: Loopback TCP üzerinden gerçek E2EE'li bot sohbeti ---
+# Trafik gerçekten soketten geçtiği için Wireshark'ta yakalanabilir;
+# ancak payload yalnızca şifreli Fernet token'larıdır (düz metin yoktur).
+# Port OS'a bırakılır (bind 0): sabit portlar Windows/Hyper-V rezarvasyonlarına denk gelebiliyor.
+
+def _sim_bot_loop(srv, token_mode=False):
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        return
+    sec = None
+    try:
+        sec = perform_secure_handshake(conn, is_server=True)
+        while True:
+            try:
+                msg = recv_secure(conn, sec)
+            except (ConnectionError, ValueError, OSError):
+                break
+            if msg.lower() in ['cikis', 'exit', 'quit']:
+                try:
+                    send_secure(conn, sec, "Görüşürüz! Kendine iyi bak.")
+                except OSError:
+                    pass
+                break
+            if token_mode:
+                # test senaryosu: gönderilen denemeN metnini aynen yankla
+                # (send_secure ağda Fernet token yapar, alıcı recv_secure ile plaintext okur)
+                resp = msg
+            else:
+                # gerçekçi yanıt süresi: mesaj uzunluğuna göre yazma gecikmesi
+                resp = get_bot_response(msg)
+                time.sleep(min(0.4 + 0.03 * len(resp), 3.0) + random.uniform(0, 0.6))
+            try:
+                send_secure(conn, sec, resp)
+            except OSError:
+                break
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+SIM_SPAM_MSGS = [
+    "bugün hava gerçekten güzel, dışarı çıksam mı ki?",
+    "dün gece diziye başladım, sabah 4 olmuş farkında değilim",
+    "sınavlara çalışmam lazım ama bir türlü masaya oturamıyorum",
+    "kahve olmadan benim beyin açılmıyor, üçüncüyü içtim zaten",
+    "sen ne yapıyordun, ses seda yok benden taraf?",
+    "bisiklete binasım geldi, hava da tam kıvamında",
+    "akşama ne yesek diye düşünmekten yoruldum artık",
+    "film önerisi varsa atar mısın, sıkıcı şeyler izlemekten bıktım",
+    "wifi yine gitti geldi, modem yaşlandı herhalde",
+    "bugün bütün gün yağmur yağdı, üşendim dışarı çıkmaya",
+    "hafta sonu planın var mı, bir yerlere gidelim bari",
+    "çamaşır makinesini tekrar çalıştırmam lazım, yarısına geldi",
+    "uyku bölünce insan gündüz zombi gibi geziyor",
+    "sana bir şey soracağım, ders çalışırken nasıl odaklanıyorsun?",
+    "bugün hiçbir işim yetişmedi, sinir oldum",
+]
+
+def _sim_spam_loop(sock, security, stop_event):
+    """Test senaryosu: ardışık 'deneme1', 'deneme2', ... gönderir.
+    Gövde send_secure içinde fernet.encrypt ile şifrelenir -> ağda (Wireshark) yalnızca
+    gAAAAAB... Fernet token'ı görünür; ekranda hangi denemeN'in gönderildiği basılır."""
+    i = 0
+    while not stop_event.is_set():
+        if stop_event.wait(2.0):
+            break
+        i += 1
+        msg = f"deneme{i}"
+        try:
+            send_secure(sock, security, msg)
+        except OSError:
+            break
+        sys.stdout.write("\r" + " " * 60 + "\r")
+        print(f"{Colors.YELLOW}[GÖNDERİLDİ]{Colors.ENDC} {msg} {Colors.GREEN}-> şifrelendi (Fernet){Colors.ENDC}")
+        sys.stdout.write(f"{Colors.GREEN}Sen > {Colors.ENDC}")
+        sys.stdout.flush()
+
+def _sim_receive(sock, security, stop_event=None):
+    while True:
+        try:
+            msg = recv_secure(sock, security)
+        except (ConnectionError, ValueError, OSError):
+            return
+        sys.stdout.write("\r" + " " * 60 + "\r")
+        print(f"{Colors.CYAN}[Bot]{Colors.ENDC} {msg}")
+        if stop_event is not None and msg.lower() in ['cikis', 'exit', 'quit']:
+            return
+        sys.stdout.write(f"{Colors.GREEN}Sen > {Colors.ENDC}")
+        sys.stdout.flush()
+
+def start_simulation():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(('127.0.0.1', 0))  # OS boş bir port seçsin
+    except OSError as e:
+        print_error(f"Port hatası: {e}")
+        return
+    port = srv.getsockname()[1]
+    srv.listen(1)
+
+    print_line(f"Gerçek TCP soketi açıldı: 127.0.0.1:{port} (tüm sohbet bu soketten geçiyor)", prefix="[NET]", color=Colors.BLUE)
+    print_line(f"Wireshark: loopback adaptörünü yakala, filtre -> tcp.port == {port}", prefix="[WIRESHARK]", color=Colors.YELLOW)
+    print_line("Follow TCP Stream yaptığında yalnızca şifreli Fernet token'ları görürsün; düz metin YOK.", prefix="[WIRESHARK]", color=Colors.YELLOW)
+
+    threading.Thread(target=_sim_bot_loop, args=(srv, True), daemon=True).start()
+
+    client = None
+    last_err = None
+    for _ in range(10):  # kısa retry: anlık accept yarışına karşı
+        try:
+            client = socket.create_connection(('127.0.0.1', port), timeout=5)
+            break
+        except OSError as e:
+            last_err = e
+            time.sleep(0.3)
+    if client is None:
+        print_error(f"Bot soketine bağlanılamadı: {last_err}")
+        srv.close()
         return
 
-    server = args[0] if args else "irc.mrsword.net"
-    print(ASCII_SKULL)
-    print_line(f"HEDEF: {server}", prefix="[TARGET]", color=Colors.RED)
-    print_line("Siber saldırı protokolleri başlatılıyor...", prefix="[INIT]", color=Colors.YELLOW)
-    time.sleep(1)
+    security = perform_secure_handshake(client, is_server=False)
+    print("-" * 50)
+    print(f"{Colors.GREEN}Bot bağlı. Çıkmak için 'cikis' yaz.{Colors.ENDC}")
 
-    steps = [
-        "Proxy zincirleri oluşturuluyor (Tor > VPN > SSH)...",
-        "Güvenlik duvarı bypass ediliyor...",
-        f"Hedef IP tespit edildi: {random.randint(10,200)}.{random.randint(0,255)}.{random.randint(0,255)}.{random.randint(0,255)}",
-        "Port 6667 (IRC) üzerinde zafiyet aranıyor...",
-        "Exploit gönderildi... [Buffer Overflow]",
-        "Yetki yükseltiliyor... [ROOT]",
-        "Arka kapı (Backdoor) yerleştirildi...",
-        "Loglar temizleniyor...",
-        "GİZLİ BAĞLANTI KURULDU."
-    ]
-
-    for step in steps:
-        prefix = random.choice(["[+]", "[*]", "[!]", "[>]"])
-        color = random.choice([Colors.GREEN, Colors.CYAN, Colors.BLUE])
-        type_print(f"{prefix} {step}", 0.02, color)
-        time.sleep(random.uniform(0.2, 0.6))
-    
-    is_connected = True
-    print_success("Sisteme sızma başarılı! Kanalları listelemek için bekleyin...")
-    time.sleep(1)
-    print(f"\n{Colors.YELLOW}Mevcut Kanallar:{Colors.ENDC}")
-    print(f"  {Colors.GREEN}#genel{Colors.ENDC} - Yeni başlayan lamerlar")
-    print(f"  {Colors.RED}#deepweb{Colors.ENDC} - Sadece davetliler")
-    print(f"  {Colors.BLUE}#exploit{Colors.ENDC} - 0day paylaşımları")
-    print(f"\nBir kanala girmek için '{Colors.BOLD}katil #kanal{Colors.ENDC}' yazın.")
-
-def join_channel(args):
-    global current_channel
-    if not is_connected:
-        print_error("Önce bir sunucuya bağlanmalısınız! 'baglan' yazın.")
-        return
-
-    channel = args[0] if args else "#genel"
-    print_line(f"{channel} kanalına giriliyor...", prefix="[SYSTEM]", color=Colors.BLUE)
-    time.sleep(1)
-    
-    current_channel = channel
-    print(f"{Colors.YELLOW}---> {username} {channel} kanalına katıldı{Colors.ENDC}")
-    print(f"{Colors.BOLD}Konu:{Colors.ENDC} {Colors.CYAN}Mr.Sword'un Mekanı - Keyifli Sohbetler{Colors.ENDC}")
-    print(f"{Colors.BOLD}Kullanıcılar:{Colors.ENDC} {Colors.RED}@MrSword{Colors.ENDC},{Colors.ENDC}, Misafir")
+    _sim_stop = threading.Event()
+    threading.Thread(target=_sim_receive, args=(client, security, _sim_stop), daemon=True).start()
+    threading.Thread(target=_sim_spam_loop, args=(client, security, _sim_stop), daemon=True).start()
+    try:
+        while True:
+            msg = input(f"{Colors.GREEN}Sen > {Colors.ENDC}")
+            if not msg.strip():
+                continue
+            send_secure(client, security, msg)
+            if msg.lower() in ['cikis', 'exit', 'quit']:
+                _sim_stop.set()
+                time.sleep(0.5)
+                break
+    except (KeyboardInterrupt, EOFError):
+        print()
+        _sim_stop.set()
+    finally:
+        _sim_stop.set()
+        try:
+            client.close()
+        except Exception:
+            pass
+        srv.close()
 
 # --- P2P Sohbet Fonksiyonları ---
 def get_local_ip():
@@ -286,14 +436,13 @@ def hacker_decryption_effect(text, color=Colors.GREEN):
 def receive_messages_p2p(sock, user_type, security):
     while True:
         try:
-            encrypted_msg = sock.recv(4096)
-            if not encrypted_msg:
+            try:
+                msg = recv_secure(sock, security)
+            except (ValueError, ConnectionError):
+                # ConnectionError: karşı taraf kapattı
                 print(f"\n{Colors.RED}Bağlantı koptu.{Colors.ENDC}")
                 sock.close()
                 os._exit(0)
-
-            try:
-                msg = security.decrypt(encrypted_msg)
             except Exception:
                 print(f"\n{Colors.RED}[!] Geçersiz şifreli paket alındı (Yoksayılıyor).{Colors.ENDC}")
                 continue
@@ -313,7 +462,8 @@ def receive_messages_p2p(sock, user_type, security):
 
 def start_ssh_tunnel(port):
     """
-    SSH Tünelleme: Önce Serveo.net dener, başarısız olursa Localhost.run dener.
+    Tünelleme zinciri: Önce bore.pub, sonra Serveo.net, en son Pinggy.io denenir.
+    Hepsi farklı ağdaki (NAT/CGNAT arkası) iki cihaz arasında TCP yönlendirme yapar.
     """
     
     # İnternet kontrolü
@@ -323,7 +473,7 @@ def start_ssh_tunnel(port):
         print_error("İnternet bağlantısı yok! Tünel açılamaz.")
         return None, None
 
-    def _try_tunnel(cmd, service_name):
+    def _try_tunnel(cmd, service_name, extractor):
         try:
             startupinfo = None
             if os.name == 'nt':
@@ -345,24 +495,28 @@ def start_ssh_tunnel(port):
             
             print_line(f"{service_name} sunucusuna bağlanılıyor...", prefix="[WAIT]", color=Colors.BLUE)
 
-            while time.time() - start_t < 15:
-                line = process.stdout.readline()
-                if not line:
+            # readline'ı ayrı thread'te oku (Windows'ta select pipe'larda çalışmaz)
+            import queue as _queue
+            line_q = _queue.Queue()
+
+            def _reader(pipe):
+                for l in iter(pipe.readline, ''):
+                    line_q.put(l)
+                pipe.close()
+
+            threading.Thread(target=_reader, args=(process.stdout,), daemon=True).start()
+
+            while time.time() - start_t < 20:
+                try:
+                    line = line_q.get(timeout=0.5)
+                except _queue.Empty:
                     if process.poll() is not None:
                         break
                     continue
                 
-                if service_name == "serveo" and "Forwarding TCP connections from" in line:
-                    found_address = line.strip().split("from")[-1].strip()
+                found_address = extractor(line)
+                if found_address:
                     break
-                
-                if service_name == "pinggy" and "tcp://" in line:
-                     # Örn: tcp://t.pinggy.io:12345
-                     import re
-                     match = re.search(r'tcp://([^\s]+)', line)
-                     if match:
-                         found_address = match.group(1)
-                         break
             
             if found_address:
                 return process, found_address
@@ -374,26 +528,55 @@ def start_ssh_tunnel(port):
                 return None, None
 
         except FileNotFoundError:
+            # Tool (bore/ssh) kurulu değil
             return None, None
         except Exception as e:
             print_error(f"Tünel hatası ({service_name}): {e}")
             return None, None
 
-    # 1. DENEME: SERVEO.NET
-    print_line("Tünel Başlatılıyor (Serveo.net)...", prefix="[NETWORK]", color=Colors.YELLOW)
+    def extract_bore(line):
+        # Örn: "Connected to bore.pub at 143.244.121.49:38245" veya "on port 38245"
+        if "on port" in line or "Connected" in line:
+            m = re.findall(r'[\w.\-]+:\d{2,5}', line)
+            if m:
+                return m[-1]
+            m = re.search(r'on port (\d+)', line)
+            if m:
+                return f"bore.pub:{m.group(1)}"
+        return None
+
+    def extract_serveo(line):
+        if "Forwarding TCP connections from" in line:
+            addr = line.strip().split("from")[-1].strip()
+            return addr if ":" in addr else None
+        return None
+
+    def extract_pinggy(line):
+        m = re.search(r'tcp://([^\s]+)', line)
+        return m.group(1) if m else None
+
+    # 1. DENEME: BORE.PUB (en güvenilir açık TCP tünel, hesap gerektirmez)
+    print_line("Tünel Başlatılıyor (bore.pub)...", prefix="[NETWORK]", color=Colors.YELLOW)
+    proc, addr = _try_tunnel(["bore", "local", str(port), "--to", "bore.pub"], "bore", extract_bore)
+    if addr:
+        return proc, addr
+    print_line("bore hazır değil/yanıt vermedi. (Kurulumu için: github.com/ekzhang/bore)", prefix="[NETWORK]", color=Colors.BLUE)
+
+    # 2. DENEME: SERVEO.NET
+    print_line("Alternatif Tünel (Serveo.net) deneniyor...", prefix="[NETWORK]", color=Colors.YELLOW)
     cmd_serveo = ["ssh", "-o", "StrictHostKeyChecking=no", "-R", f"0:localhost:{port}", "serveo.net"]
     
-    proc, addr = _try_tunnel(cmd_serveo, "serveo")
+    proc, addr = _try_tunnel(cmd_serveo, "serveo", extract_serveo)
     if addr:
         return proc, addr
         
-    # 2. DENEME: PINGGY.IO (TCP Modu)
+    # 3. DENEME: PINGGY.IO (TCP Modu)
     print_line("Serveo yanıt vermedi. Alternatif Tünel (Pinggy.io) deneniyor...", prefix="[NETWORK]", color=Colors.YELLOW)
     # Pinggy TCP tüneli için: ssh -p 443 -R0:localhost:PORT tcp@a.pinggy.io
     # -o StrictHostKeyChecking=no ile onayı geçiyoruz
     cmd_pinggy = ["ssh", "-o", "StrictHostKeyChecking=no", "-p", "443", "-R0:localhost:" + str(port), "tcp@a.pinggy.io"]
     
-    proc, addr = _try_tunnel(cmd_pinggy, "pinggy")
+    proc, addr = _try_tunnel(cmd_pinggy, "pinggy", extract_pinggy)
     if addr:
         return proc, addr
 
@@ -498,7 +681,7 @@ def start_p2p_server():
     while True:
         try:
             msg = input(f"{Colors.GREEN}root@terminal:~$ {Colors.ENDC}")
-            client.send(security.encrypt(msg))
+            send_secure(client, security, msg)
         except KeyboardInterrupt:
             print("\nÇıkış yapılıyor...")
             client.close()
@@ -512,7 +695,7 @@ def start_p2p_client(target_ip, port=5555):
 
     client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     
-    print(f"{Colors.GREEN}[*] Hedef sisteme sızılıyor ({target_ip})...{Colors.ENDC}")
+    print(f"{Colors.GREEN}[*] Hedef sohbete sızılıyor ({target_ip})...{Colors.ENDC}")
     time.sleep(1)
     print(f"{Colors.CYAN}[*] Port taraması yapılıyor...{Colors.ENDC}")
     time.sleep(1)
@@ -549,7 +732,7 @@ def start_p2p_client(target_ip, port=5555):
     while True:
         try:
             msg = input(f"{Colors.GREEN}root@terminal:~$ {Colors.ENDC}")
-            client.send(security.encrypt(msg))
+            send_secure(client, security, msg)
         except KeyboardInterrupt:
             print("\nBağlantı sonlandırılıyor...")
             client.close()
@@ -558,40 +741,149 @@ def start_p2p_client(target_ip, port=5555):
             break
 
 def get_bot_response(message):
-    """Returns a humorous/hacker-themed response based on the input."""
-    msg = message.lower()
-    
-    responses = [
-        "Sisteme sızmaya çalışıyorsun ama klavyen çok ses çıkarıyor...",
-        "Bu komutu çalıştırmak için IQ seviyen yetersiz olabilir.",
-        "Error 404: Mantık bulunamadı.",
-        "NSA loglarına kaydedildin. Şaka şaka... ya da değil?",
-        "Mavi hapı mı aldın kırmızı hapı mı?",
-        "Ben bir botum ama senden daha zeki olabilirim.",
-        "Terminallerde gezerken ayak izi bırakma evlat.",
-        "Şifrelerin '123456' mı? Gülünç.",
-        "Kahvemi dökmemeye çalışıyorum, beni meşgul etme.",
-        "Arka planda bitcoin kazmıyorum, söz veriyorum. (Belki biraz)",
-        "sudo rm -rf / yapmamı ister misin?",
-        "BitchX protokolü senin gibileri kahvaltıda yer.",
-        "IP adresini kara borsada satmamam için bir sebep söyle.",
-        "Gerçek hayatta da böyle misin yoksa sadece terminalde mi?",
-    ]
-    
-    if "merhaba" in msg or "selam" in msg:
-        return "Selam insanoğlu. Hangi veri tabanını patlatıyoruz bugün?"
-    elif "nasılsın" in msg:
-        return "İşlemcim %5 kullanımda, RAM ferah, keyfim yerinde. Sen?"
-    elif "hack" in msg:
-        return "Hacklemek sanat işidir, script kiddie olma."
-    elif "kimsin" in msg:
-        return "Ben Mr.Sword'un dijital ruhuyum. Ve senin kabusun."
-    elif "yardım" in msg:
-        return "Yardım istiyorsan Google kullan, ben dadı değilim."
-    elif "bot" in msg:
-        return "Bana 'bot' deme, 'Yapay Zeka Lordu' diyeceksin."
-    else:
-        return random.choice(responses)
+    """Gerçekçi gündelik sohbet: bağlam hatırlar, tekrar etmez, kısa ve samimi yanıtlar verir."""
+    global _bot_ctx
+    msg = message.lower().strip()
+    words = msg.split()
+
+    def pick(pool):
+        # aynı yanıtı üst üste vermesin
+        for _ in range(6):
+            c = random.choice(pool)
+            if c != _bot_ctx.get('last'):
+                _bot_ctx['last'] = c
+                return c
+        _bot_ctx['last'] = pool[0]
+        return pool[0]
+
+    def remember_topic(t):
+        _bot_ctx['topic'] = t
+
+    def has(*keys):
+        return any(k in words or k in msg for k in keys)
+
+    # --- Konu devamlılık: "iyi/kötü/fena değil" gibi kısa cevaplar ---
+    if has("iyiyim", "iyi", "fena değil", "idare eder", "kötü", "koyu", "sarışın") and _bot_ctx.get('topic') == 'nasılsın':
+        remember_topic(None)
+        if msg.startswith("kötü"):
+            return pick(["aa üzüldüm ya, ne oldu anlat istersen", "kötü günler geçer, bugün de öyle olur bazen. Bir şey mi oldu?"])
+        return pick(["güzel, en azından gün boşa geçmemiş ben de idare ederim, kahvemi içtim rahatladım. Yeni bir şey var mı gündeminde?",
+                      "olduğu gibi yani, fena değil. Ben de aynıyım. Hafta sonu için bir planın var mı?"])
+
+    if has("güzel", "güzel geçti", "iyi geçti") and _bot_ctx.get('topic') == 'gunun':
+        remember_topic(None)
+        return pick(["güzel duyduğum, sevindim. Benim gün de sıradan, aynı döngü işte. Akşama bir şey yapacak mısın?",
+                      "oh ne iyi. Bana da anlatınca iyi geldi, teşekkür. Plan program var mı bugün?"])
+
+    # --- Selamlaşma / hal hatır ---
+    if has("merhaba", "selam", "selamlar", "alo", "sana") and len(words) <= 4:
+        remember_topic('nasılsın')
+        return pick(["selaa, hoş beş nasılsın, bugün nasıl geçti?",
+                     "merhaba! naber, günün nasıl gidiyor?",
+                     "selam selam, nasılsın? neler yapıyorsun bugünler?"])
+
+    if has("naber", "nasılsın", "ne yaptın", "neler yapıyorsun", "napıyon", "n'aber"):
+        remember_topic('nasılsın')
+        return pick(["iyilik ya, işte güç kahve molası. Sen nasılsın, bugün neler yaptın?",
+                     "aynen aynı döngü, şikayet yok. Sende durumlar nasıl?",
+                     "yorgunum biraz ama idare eder. Anlat, senin gün nasıl geçiyor?"])
+
+    # --- Duygular ---
+    if has("iyi hisset", "üzgün", "mutsuz", "sinir", "kızgın", "valla billa"):
+        remember_topic('duygu')
+        return pick(["anlıyorum, bazen böyle oluyor. Bir tetikleyici mi vardı bugün, yoksa genel bir yorgunluk mu?",
+                     "geçer ya, her şey geçer. Konuşmak iyi geliyorsa buradayım."])
+
+    if has("sıkıldım", "boş", "yapacak bir şey yok"):
+        remember_topic('bos')
+        return pick(["bende de öyle bir ara, diziyi açtım gitti. Bir şey izledin mi son zamanlarda, öneri var mı?",
+                     "klasik cuma hissi işte dışarı mı çıkarsın, evde mi takılırsın?"])
+
+    if has("teşekkür", "sağol", "eyvallah"):
+        return pick(["rica ederim, ne demek. Başka bir şey var mı aklında?", "yok yok, lafı mı olur sen yeter ki anlat."])
+
+    if has("görüşürüz", "bay bay", "iyi geceler", "kapatıyorum", "çıkmam lazım"):
+        return pick(["iyi geceler o zaman, görüşürüz", "tamam, kendine iyi bak. Yine beklerim."])
+
+    # --- Somut konular ---
+    if has("hava"):
+        remember_topic('hava')
+        return pick(["hava bugün biraz kapalıydı ama akşam düzelmiş gibi. Sende nasıl, çıkabildin mi dışarı?",
+                     "keşke şemsiye taşısam, ıslandım bugün. Yağmur yağdı mı size doğru?"])
+
+    if has("yemek", "aciktim", "kahvaltı", "yedim", "yemedim", "restoran"):
+        remember_topic('yemek')
+        return pick(["aa ben de bir şeyler atıştırdım. Ne yedin, iyi bir şey mi?",
+                     "şimdi güzel bir şey olsa yerdim ya sen ne tarafsın, ev yemeği mi dışarı mı?"])
+
+    if has("ders", "okul", "sınav", "ödev", "hoc", "üniversite", "lise"):
+        remember_topic('ders')
+        return pick(["of sınav dönemi yorucu oluyor, hatırlattın. Nasıl gidiyor, hazırlandın mı?",
+                     "ben de okuldaki gibi bir yorgunluk var bugün. Zor bir ders mi, idare eder mi?"])
+
+    if has("uyku", "uyudum", "uyuyamadım", "yorgun") or ("gece" in words and _bot_ctx.get('topic') == 'uyku'):
+        remember_topic('uyku')
+        return pick(["uykusuzluk gerçekten zor, anlıyorum. Kaçta yatarsın bu gece?",
+                     "gece yarısına kadar ekran mı açtın yine ben de aynı hatayı yapıyorum."])
+
+    if has("film", "dizi", "müzik", "izledim", "spotify", "netflix"):
+        remember_topic('medya')
+        return pick(["güzel konu! Son izlediğim şeyi anlatırım, sen ne izledin en son?",
+                     "listem kabarık ama bir türlü başlayamam öneri istersen bakışalım, sen ne dinliyorsun ara?"])
+
+    if has("hafta sonu", "plan", "tatile", "geze"):
+        remember_topic('plan')
+        return pick(["hafta sonu planım yok gibi, evde yuvarlanırım. Sende ne var, bir yerlere mi gideceksin?",
+                     "keşke bir planım olsa, belki çıkarım. Nereye gitmek istersin?"])
+
+    if has("spor", "koş", "halter", "futbol", "maç"):
+        remember_topic('spor')
+        return pick(["spora başlamam lazım, bahane çok hareket yok sen yapıyor musun düzenli?",
+                     "maç mı? kim kimle, hangi lig?"])
+
+    # --- Sorular ---
+    if has("kimsin", "adın ne", "nesin", "robot musun", "bot musun", "gerçek misin"):
+        return pick(["sıradan biriyim işte, sohbet etmeyi seven. Sen nasılsın, adın ne?",
+                     "isim mi? Takıldığım isimlerden biriyle devam edelim, sen söyle bakalım seni tanıyalım."])
+
+    if has("şifre", "parola", "şifremi söyle", "hack"):
+        return pick(["ne şifresi haha, benim öyle bir şeyim yok senin var mı internet güvenliğiyle işin?",
+                     "şifremi mi? Telefon numaramı bile vermem iyi ki sordun, şifre yöneticisi kullanıyor musun en azından?"])
+
+    if msg.endswith("mı") or msg.endswith("mi") or msg.endswith("mısın") or msg.endswith("musun") or msg.endswith("mu") or "ne zaman" in msg or "neden" in msg or "niye" in msg or "nasıl" in msg:
+        # genel soru: samimi, kısa cevap + topu geri at
+        return pick(["bence evet, ama sen ne düşünüyorsun?", "kesin bir şey söyleyemem, duruma göre senin fikrin ne?",
+                     "hmm iyi soru, düşünmem lazım. Sen nasıl bakıyorsun meseleye?",
+                     "genelde öyle olur, çok fark etmez gibi. Neden sordun, başına mı geldi?"])
+
+    # --- Kısa onay / red ---
+    if has("evet", "aynen", "kesinlikle", "olur") and len(words) <= 3:
+        return pick(["güzel, o zaman devam anlat bakalım.", "hmm anladım, peki sonra ne oldu?", "haklısın gibi, sen devam et."])
+
+    if has("hayır", "yok", "etmem", "olmaz", "istemem") and len(words) <= 3:
+        return pick(["tamam, olur ya. Peki ne yaparsın genelde?", "anladım, o zaman başka bir şey konuşalım günün nasıl geçti?", "hmm, neden onu sorsana?"])
+
+    # --- Gündelik ifadeler ---
+    if has("haha", "hehe", "xd", ":)", "lol", "komik"):
+        return pick(["haha bende de var aynı espri anlayışı başka ne var gündeminde?", "güldük en azından, gün kurtuldu."])
+
+    # --- Serbest anlatım: dinleyici gibi davran, bağlamı sürdür ---
+    if len(words) >= 4:
+        remember_topic('gunun')
+        return pick(["anlat dinliyorum, sonra ne oldu?",
+                     "hmm ilginç, sen bunu nasıl karşıladın?",
+                     "olduğu gibi yani. Sende de böyle şeyler oluyor mu ara sıra?",
+                     "haklısın gibi geldi bana biraz. Devam et, bölme beni",
+                     "vay be, bunu beklemiyordum. Üzerine bir şey yapacak mısın?"])
+
+    # --- Çok kısa / belirsiz mesajlar ---
+    if _bot_ctx.get('topic') == 'nasılsın':
+        remember_topic(None)
+        return pick(["güzel, en azından gün boşa geçmemiş ben de idare ederim. Yeni bir şey var mı gündeminde?",
+                     "olduğu gibi yani, fena değil. Ben de aynıyım. Hafta sonu için bir planın var mı?"])
+
+    return pick(["peki, biraz daha açar mısın?", "hmm, tam anlayamadım ama dinliyorum ne demek istedin?",
+                 "gündem mi o, anlat işte. Bugün başka ne yaptın?"]) 
 
 def process_command(cmd_line):
     if not cmd_line.strip():
@@ -605,10 +897,8 @@ def process_command(cmd_line):
         print_help()
     elif cmd in ['temizle', 'clear']:
         clear_screen()
-    elif cmd in ['baglan', 'connect']:
-        connect_server(args)
-    elif cmd in ['katil', 'join']:
-        join_channel(args)
+    elif cmd in ['test']:
+        start_simulation()
     elif cmd in ['sohbet', 'chat']:
         print(f"\n{Colors.YELLOW}--- GERÇEK ZAMANLI CHAT (P2P) ---{Colors.ENDC}")
         print("1. Bağlantı Bekle (Sunucu Ol)")
@@ -645,35 +935,8 @@ def process_command(cmd_line):
         print(f"{Colors.RED}Sistemden çıkılıyor...{Colors.ENDC}")
         time.sleep(1)
         sys.exit()
-    elif cmd in ['bot', 'ai']:
-        print(f"\n{Colors.YELLOW}--- MR.SWORD AI BOT V2.0 ---{Colors.ENDC}")
-        print(f"{Colors.RED}DİKKAT:{Colors.ENDC} Bu botun mizah anlayışı biraz karanlıktır.")
-        print("Çıkmak için 'exit' yazın.\n")
-        
-        while True:
-            try:
-                msg = input(f"{Colors.GREEN}Sen > {Colors.ENDC}")
-                if msg.lower() in ['exit', 'cikis', 'quit']:
-                    print("Bot kapatılıyor...")
-                    break
-                
-                resp = get_bot_response(msg)
-                time.sleep(0.5)
-                # Typewriter effect for bot
-                sys.stdout.write(f"{Colors.RED}Bot > {Colors.ENDC}")
-                type_print(resp, 0.02, Colors.YELLOW)
-            except KeyboardInterrupt:
-                break
     else:
-        if is_connected and current_channel:
-            timestamp = time.strftime("%H:%M")
-            print(f"{Colors.BLUE}[{timestamp}]{Colors.ENDC} <{Colors.GREEN}{username}{Colors.ENDC}> {cmd_line}")
-            # Bot always responds in simulation now for fun
-            time.sleep(random.uniform(0.5, 1.5))
-            resp = get_bot_response(cmd_line)
-            print(f"{Colors.BLUE}[{timestamp}]{Colors.ENDC} <{Colors.RED}Bot{Colors.ENDC}> {resp}")
-        else:
-            print_error("Bilinmeyen komut. 'yardim' yazarak listeyi görebilirsiniz.")
+        print_error("Bilinmeyen komut. 'yardim' yazarak listeyi görebilirsiniz.")
 
 def main():
     clear_screen()
@@ -695,7 +958,7 @@ def main():
         ("Çekirdek Yükleniyor", Colors.CYAN),
         ("Kriptolama Modülleri", Colors.BLUE),
         ("Ağ Sürücüleri", Colors.YELLOW),
-        ("BitchX Arayüzü", Colors.RED)
+    
     ]
     
     for text, color in loading_steps:

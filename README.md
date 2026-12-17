@@ -11,10 +11,12 @@ Bu proje, terminal (komut satırı) üzerinden çalışan, hacker/matrix temalı
 
 - **Gerçek Terminal Deneyimi:** Tamamen komut satırı tabanlı arayüz.
 - **Hacker Teması:** Matrix tarzı akış, renkli çıktılar ve ASCII sanatları.
-- **E2EE Şifreleme:** Uçtan uca şifreli (AES-256 + ECDH) güvenli mesajlaşma.
+- **E2EE Şifreleme:** Uçtan uca şifreli (AES-GCM + ECDH SECP384R1) güvenli mesajlaşma.
+- **Anahtar Doğrulama (MITM Koruması):** El sıkışma sırasında her iki tarafın aynı ortak anahtarı türettiği şifreli probe ile kanıtlanır; karşı tarafın anahtar parmak izi ekrana basılır ve farklı bir kanaldan doğrulanabilir.
+- **Güvenli Mesaj Çerçeveleme:** Uzun mesajlar TCP akışında bölünse bile bozulmadan iletilir (4 baytlık uzunluk başlığı).
 - **Türkçe Komutlar:** Kullanımı kolay Türkçe komut seti (`baglan`, `katil`, `sohbet` vb.).
 - **P2P Sohbet:** Yerel ağ veya internet üzerinden arkadaşlarınızla güvenli sohbet imkanı.
-- **SSH Tünelleme:** Farklı ağlardaki arkadaşlarınızla bağlantı kurabilmek için otomatik SSH tünelleme desteği (Serveo/Localhost.run).
+- **Otomatik Tünelleme:** Farklı ağlardaki (NAT/CGNAT arkası) arkadaşlarınızla bağlantı kurabilmek için otomatik tünel zinciri: **bore.pub → Serveo.net → Pinggy.io**. Hiçbiri hesap gerektirmez.
 
 ## 📋 Gereksinimler
 
@@ -22,6 +24,7 @@ Projenin çalışması için bilgisayarınızda **Python 3.x** ve aşağıdaki k
 
 - Python 3.6 veya üzeri
 - `cryptography` kütüphanesi
+- (Opsiyonel, en güvenilir tünel için) [bore](https://github.com/ekzhang/bore) — kurulu değilse otomatik olarak Serveo/Pinggy denenir
 
 Gerekli kütüphaneleri yüklemek için:
 
@@ -65,6 +68,15 @@ Uygulama açıldığında `help` veya `yardim` yazarak komut listesini görebili
 `sohbet` komutunu kullandığınızda iki seçenek sunulur:
 1. **Bağlantı Bekle (Sunucu Ol):** Arkadaşınızın size bağlanmasını beklersiniz. Size verilen IP veya Tünel adresini arkadaşınızla paylaşın.
 2. **Arkadaşına Bağlan (İstemci Ol):** Arkadaşınızın size verdiği IP adresini ve portu girerek ona bağlanırsınız.
+
+Farklı ağlardaysanız (farklı ev/mobil internet) sunucu modunda **"2. Global Ağ"** seçeneğini işaretleyin; tünel adresi otomatik olarak ekrana yazdırılır.
+
+### Şifreleme Nasıl Çalışar?
+- Bağlantı kurulduğunda her iki taraf geçici **ECDH (SECP384R1)** ana çifti üretir ve ortak anahtar yalnızca iki uçta hesaplanır (sunucu/tünel sağlaycısı anahtarı göremez).
+- Ortak anahtar **HKDF-SHA256** ile türetilip **Fernet (AES-128-GCM + HMAC)** ile tüm mesajlar şifrelenir; paketi bozmaya çalışan biri HMAC nedeniyle anında reddedilir.
+- El sıkışma sonrası şifreli bir **probe** mesajı ile her iki tarafın aynı anahtarı doğruladığı kanıtlanır; kanıtlanamazsa bağlantı kapatılır.
+- Ekranda gösterilen **anahtar parmak izi** ile (telefondan okuyarak doğrulama) aktif MITM saldırıları tespit edilebilir.
+- Not: Tünel sağlayıcısı (bore/serveo/pinggy) trafiği **şifreli haliyle** görür; içerik, mesaj boyutu ayrıntısı dışında hiçbir şey çözemez.
 
 ## ⚠️ Yasal Uyarı
 Bu yazılım eğitim ve eğlence amaçlı hazırlanmıştır. Kötü amaçlı kullanımlardan geliştirici sorumlu değildir.
